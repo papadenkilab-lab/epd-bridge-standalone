@@ -1031,6 +1031,294 @@ def _load_dotenv() -> None:
         pass
 
 
+# ============================================================
+# v1.64: セルフケア (DuckDNS の向き先維持 + 自分の証明書の自動更新)
+# DUCKDNS_TOKEN と DUCKDNS_SUBDOMAIN が設定されたときだけ動く。
+# - DUCKDNS_NODE_HOST があれば、そのホストの実IPに
+#   <sub>.duckdns.org の A レコードを追随させる (ノード移転対策)
+# - SELFCERT_DOMAIN があれば、TLS_CERT の証明書の残り日数を見て、
+#   しきい値以下で ACME (DNS-01) により自動更新し、自分を再実行する
+# ============================================================
+_ORIG_ARGV = sys.argv[:]
+
+
+def _sc_log(msg):
+    print(f"[selfcare] {msg}", flush=True)
+
+
+def _der_len(n):
+    if n < 128:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _der(tag, content):
+    return bytes([tag]) + _der_len(len(content)) + content
+
+
+def _der_int(raw):
+    b = raw.lstrip(b"\x00") or b"\x00"
+    if b[0] & 0x80:
+        b = b"\x00" + b
+    return _der(0x02, b)
+
+
+def _der_oid(arcs):
+    out = bytearray([40 * arcs[0] + arcs[1]])
+    for a in arcs[2:]:
+        chunk = [a & 0x7F]
+        a >>= 7
+        while a:
+            chunk.append(0x80 | (a & 0x7F))
+            a >>= 7
+        out.extend(reversed(chunk))
+    return _der(0x06, bytes(out))
+
+
+def _ec_sec1_pem(key):
+    import base64 as _b64
+    x, y = key.pub
+    pub = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+    der = _der(0x30, _der_int((1).to_bytes(1, "big"))
+               + _der(0x04, key.d.to_bytes(32, "big"))
+               + _der(0xA0, _der_oid([1, 2, 840, 10045, 3, 1, 7]))
+               + _der(0xA1, _der(0x03, b"\x00" + pub)))
+    body = _b64.encodebytes(der).decode("ascii")
+    return ("-----BEGIN EC PRIVATE KEY-----\n" + body
+            + "-----END EC PRIVATE KEY-----\n")
+
+
+def _build_csr_der(key, domain):
+    """P-256 鍵と SAN (DNS:domain) から PKCS#10 CSR (DER) を作る。"""
+    x, y = key.pub
+    pub = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+    name = _der(0x30, _der(0x31, _der(0x30,
+                _der_oid([2, 5, 4, 3])
+                + _der(0x0C, domain.encode("utf-8")))))
+    spki = _der(0x30, _der(0x30, _der_oid([1, 2, 840, 10045, 2, 1])
+                           + _der_oid([1, 2, 840, 10045, 3, 1, 7]))
+                + _der(0x03, b"\x00" + pub))
+    san = _der(0x30, _der(0x82, domain.encode("ascii")))
+    ext = _der(0x30, _der_oid([2, 5, 29, 17]) + _der(0x04, san))
+    attr = _der(0x30, _der_oid([1, 2, 840, 113549, 1, 9, 14])
+                + _der(0x31, _der(0x30, ext)))
+    tbs = _der(0x30, _der_int(b"\x00") + name + spki + _der(0xA0, attr))
+    sig = key.sign_sha256(tbs)
+    sig_der = _der(0x30, _der_int(sig[:32]) + _der_int(sig[32:]))
+    return _der(0x30, tbs
+                + _der(0x30, _der_oid([1, 2, 840, 10045, 4, 3, 2]))
+                + _der(0x03, b"\x00" + sig_der))
+
+
+def _cert_not_after(path):
+    """証明書ファイルの有効期限 (epoch秒)。読めなければ None。"""
+    try:
+        import ssl as _s
+        info = _s._ssl._test_decode_cert(str(path))
+        return _s.cert_time_to_seconds(info["notAfter"])
+    except Exception:
+        pass
+    try:
+        import subprocess as _sp
+        r = _sp.run(["openssl", "x509", "-in", str(path), "-noout",
+                     "-enddate"], capture_output=True, text=True,
+                    timeout=15)
+        if r.returncode == 0 and "=" in r.stdout:
+            import ssl as _s
+            return _s.cert_time_to_seconds(r.stdout.split("=", 1)[1]
+                                           .strip())
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_a(host):
+    import socket as _sock
+    try:
+        infos = _sock.getaddrinfo(host, None, _sock.AF_INET,
+                                  _sock.SOCK_STREAM)
+        return infos[0][4][0] if infos else None
+    except Exception:
+        return None
+
+
+def _duckdns_api(token, sub, ip=None, txt=None):
+    params = {"domains": sub, "token": token}
+    if ip is not None:
+        params["ip"] = ip
+    if txt is not None:
+        params["txt"] = txt
+    r = requests.get("https://www.duckdns.org/update", params=params,
+                     timeout=20)
+    return r.text.strip()
+
+
+def _wait_txt(domain, expect, timeout_sec=180):
+    """_acme-challenge の TXT が伝播するのを DoH で見届ける。"""
+    name = f"_acme-challenge.{domain}"
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            r = requests.get("https://dns.google/resolve",
+                             params={"name": name, "type": "TXT"},
+                             timeout=15)
+            for ans in (r.json().get("Answer") or []):
+                if expect in str(ans.get("data", "")):
+                    return True
+        except Exception:
+            pass
+        time.sleep(10)
+    return False
+
+
+def _selfcert_renew(cfg, data_dir, state):
+    """ACME (DNS-01) で TLS_CERT/TLS_KEY を更新する。成功で True。"""
+    import acme_client
+    domain = cfg["selfcert_domain"]
+    acct_path = Path(cfg["acct_file"])
+    acct_text = None
+    if acct_path.is_file():
+        acct_text = acct_path.read_text(encoding="utf-8")
+    client = acme_client.AcmeClient(acme_client.LE_PROD, acct_text)
+    if client.find_account() is None:
+        client.ensure_account()
+    if acct_text is None:
+        acct_path.write_text(client.account_key_pem(), encoding="utf-8")
+        try:
+            os.chmod(acct_path, 0o600)
+        except Exception:
+            pass
+    cert_key = acme_client._EcKey.generate()
+    csr_der = _build_csr_der(cert_key, domain)
+    order = client.new_order(domain)
+    ch = client.dns01_challenge(order)
+    if not ch.get("already_valid"):
+        _duckdns_api(cfg["token"], cfg["sub"], txt=ch["txt_value"])
+        _wait_txt(domain, ch["txt_value"])
+    client.respond_and_validate(ch["challenge_url"], ch["authz_url"])
+    order = client.finalize(order, csr_der)
+    fullchain = client.download_fullchain(order)
+    cert_path = Path(cfg["tls_cert"])
+    key_path = Path(cfg["tls_key"])
+    tmp_c = cert_path.with_suffix(cert_path.suffix + ".new")
+    tmp_k = key_path.with_suffix(key_path.suffix + ".new")
+    tmp_c.write_text(fullchain, encoding="utf-8")
+    tmp_k.write_text(_ec_sec1_pem(cert_key), encoding="utf-8")
+    try:
+        os.chmod(tmp_k, 0o600)
+    except Exception:
+        pass
+    # 書き換え前に、新しい証明書が読めて期限が十分先であることを確認
+    import ssl as _s
+    ctx = _s.SSLContext(_s.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(tmp_c), str(tmp_k))
+    na = _cert_not_after(tmp_c)
+    if na is None or na < time.time() + 60 * 86400:
+        raise RuntimeError("new certificate expiry check failed")
+    os.replace(tmp_c, cert_path)
+    os.replace(tmp_k, key_path)
+    try:
+        _duckdns_api(cfg["token"], cfg["sub"], txt="")
+    except Exception:
+        pass
+    state["last_success"] = time.time()
+    _sc_log(f"証明書を更新しました (新しい期限: "
+            f"{time.strftime('%Y-%m-%d', time.gmtime(na))} UTC)")
+    return True
+
+
+def _selfcare_loop(data_dir):
+    token = os.environ.get("DUCKDNS_TOKEN", "").strip()
+    sub = os.environ.get("DUCKDNS_SUBDOMAIN", "").strip()
+    if not token or not sub:
+        return
+    cfg = {
+        "token": token, "sub": sub,
+        "node_host": os.environ.get("DUCKDNS_NODE_HOST", "").strip(),
+        "selfcert_domain": os.environ.get("SELFCERT_DOMAIN", "").strip(),
+        "tls_cert": os.environ.get("TLS_CERT", "").strip(),
+        "tls_key": os.environ.get("TLS_KEY", "").strip(),
+        "renew_days": env_int("SELFCERT_RENEW_DAYS", 30),
+        "acct_file": os.environ.get(
+            "SELFCERT_ACCOUNT_FILE",
+            str(Path(data_dir) / "selfcert_account.json")),
+    }
+    state_path = Path(data_dir) / "selfcert_state.json"
+    state = {}
+    try:
+        if state_path.is_file():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        state = {}
+    _sc_log(f"DuckDNS 監視を開始します (sub={sub}, "
+            f"node={cfg['node_host'] or 'なし'}, "
+            f"cert={cfg['selfcert_domain'] or 'なし'})")
+
+    def save_state():
+        try:
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+        except Exception:
+            pass
+
+    tick = 0
+    while True:
+        time.sleep(60)
+        tick += 1
+        # DuckDNS の A レコード追随 (10分ごと、初回は2分後)
+        if cfg["node_host"] and (tick == 2 or tick % 10 == 0):
+            try:
+                want = _resolve_a(cfg["node_host"])
+                cur = _resolve_a(f"{sub}.duckdns.org")
+                if want and cur and want != cur:
+                    res = _duckdns_api(token, sub, ip=want)
+                    _sc_log(f"DuckDNS を更新しました: {cur} -> {want} "
+                            f"({res})")
+                elif want and cur is None:
+                    res = _duckdns_api(token, sub, ip=want)
+                    _sc_log(f"DuckDNS を設定しました: {want} ({res})")
+            except Exception as e:
+                _sc_log(f"DuckDNS 確認でエラー: {e}")
+        # 証明書の残り日数確認 (6時間ごと、初回は3分後)
+        if cfg["selfcert_domain"] and cfg["tls_cert"] \
+                and (tick == 3 or tick % 360 == 0):
+            try:
+                na = _cert_not_after(cfg["tls_cert"])
+                if na is None:
+                    _sc_log("証明書の期限が読めませんでした")
+                    continue
+                days = (na - time.time()) / 86400.0
+                if days > cfg["renew_days"]:
+                    if tick == 3:
+                        _sc_log(f"証明書の残りは {days:.0f} 日です")
+                    continue
+                now = time.time()
+                if state.get("last_success") \
+                        and now - state["last_success"] < 7 * 86400:
+                    continue  # 更新直後の再実行防止
+                if state.get("last_attempt") \
+                        and now - state["last_attempt"] < 3 * 3600:
+                    continue  # 失敗時の間引き
+                state["last_attempt"] = now
+                save_state()
+                _sc_log(f"証明書の残りが {days:.1f} 日のため更新します")
+                if _selfcert_renew(cfg, data_dir, state):
+                    save_state()
+                    if os.environ.get("SELFCERT_NO_EXEC", "") == "1" \
+                            or not _ORIG_ARGV[0].endswith(".py"):
+                        _sc_log("再実行は無効化されています "
+                                "(次回起動時に新しい証明書が使われます)")
+                    else:
+                        _sc_log("新しい証明書で再実行します")
+                        time.sleep(3)
+                        os.execv(sys.executable,
+                                 [sys.executable,
+                                  os.path.abspath(_ORIG_ARGV[0])]
+                                 + _ORIG_ARGV[1:])
+            except Exception as e:
+                _sc_log(f"証明書の確認/更新でエラー: {e}")
+
+
 def main():
     _set_tz_jst()  # v1.33 (①): 時刻表示を JST に統一する
     _load_dotenv()  # v1.63: .env があれば取り込む (既存の環境優先)
@@ -1157,6 +1445,10 @@ def main():
     threading.Thread(target=hb_alert_loop, args=(data_dir,),
                      daemon=True).start()
     threading.Thread(target=cert_loop, args=(data_dir,),
+                     daemon=True).start()
+    # v1.64: セルフケア (DUCKDNS_TOKEN / DUCKDNS_SUBDOMAIN が
+    # 設定されたときだけ中身が動く)
+    threading.Thread(target=_selfcare_loop, args=(data_dir,),
                      daemon=True).start()
     # v1.56: GAS ミラー (環境変数 GAS_MIRROR / GAS_FEED_URL /
     # GAS_ADMIN_SECRET がそろったときだけ bridge 側が動く)
