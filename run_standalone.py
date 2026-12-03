@@ -827,10 +827,26 @@ def start_front_proxy(public_port: int, feed_port: int, adjust_port: int,
             except Exception:
                 length = 0
             body = self.rfile.read(length) if length > 0 else None
+            fwd = {"x-forwarded-for", "x-forwarded-proto",
+                   "x-forwarded-host"}
             headers = {k: v for k, v in self.headers.items()
-                       if k.lower() not in hop}
+                       if k.lower() not in hop and k.lower() not in fwd}
             headers["Host"] = f"127.0.0.1:{target}"
             headers["Connection"] = "close"
+            # v1.65: 送信元情報を後段へ引き継ぐ (この中継を通すと
+            # 後段からは送信元が 127.0.0.1 に見えてしまうため)。
+            # X-Forwarded-For は既存の連鎖があれば末尾へ足す。
+            client_ip = (self.client_address[0]
+                         if self.client_address else "")
+            prior = self.headers.get("X-Forwarded-For")
+            if client_ip:
+                headers["X-Forwarded-For"] = (
+                    f"{prior}, {client_ip}" if prior else client_ip)
+            headers["X-Forwarded-Proto"] = (
+                "https" if ssl_context is not None else "http")
+            orig_host = self.headers.get("Host")
+            if orig_host:
+                headers["X-Forwarded-Host"] = orig_host
             if ssl_context is not None:
                 # v1.63.1: TLS 有効時は内部の2サーバーも HTTPS で
                 # 待ち受けるため、中継も HTTPS でつなぐ (相手は
