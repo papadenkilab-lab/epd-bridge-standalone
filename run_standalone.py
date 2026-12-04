@@ -1201,29 +1201,26 @@ def _activate_cert_pair(link_path, target):
     os.replace(str(tmp), str(link_path))
 
 
-def _prune_cert_pairs(pairs_dir, keep=3):
-    """世代フォルダを新しい順に keep 世代だけ残す (v1.72。
-    keep は有効世代を含む数で、v1.72.3 から 3 = 有効+旧2世代)。
-    ポインタ (current) の指す世代は削除しない。"""
+def _prune_cert_pairs(pairs_dir, keep_prev=2):
+    """世代整理 (v1.72.4): ポインタ (current) の指す有効世代は
+    常に残し、それ以外の世代は新しい順に keep_prev 世代だけ
+    残す (合計は最大で有効世代 + keep_prev 世代)。"""
     import shutil
     try:
         dirs = [d for d in pairs_dir.iterdir()
                 if d.is_dir() and not d.is_symlink()]
     except Exception:
         return
-    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    active = None
     current = pairs_dir / "current"
-    protected = None
     try:
         if current.is_symlink():
-            protected = Path(os.path.realpath(current)).name
+            active = Path(os.path.realpath(current)).name
     except Exception:
-        protected = None
-    kept = 0
-    for d in dirs:
-        if d.name == protected or kept < keep:
-            kept += 1
-            continue
+        active = None
+    others = [d for d in dirs if d.name != active]
+    others.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    for d in others[keep_prev:]:
         try:
             shutil.rmtree(d)
         except Exception:
@@ -1322,7 +1319,7 @@ def _selfcert_renew(cfg, data_dir, state):
     ctx2.load_cert_chain(str(link / "fullchain.pem"),
                          str(link / "key.pem"))
     state["pair_dir"] = pair_dir.name
-    _prune_cert_pairs(pairs_dir, keep=3)
+    _prune_cert_pairs(pairs_dir)
     try:
         _duckdns_api(cfg["token"], cfg["sub"], txt="")
     except Exception:
