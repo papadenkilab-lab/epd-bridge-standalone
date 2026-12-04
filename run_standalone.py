@@ -1201,8 +1201,9 @@ def _activate_cert_pair(link_path, target):
     os.replace(str(tmp), str(link_path))
 
 
-def _prune_cert_pairs(pairs_dir, keep=2):
-    """世代フォルダを新しい順に keep 世代だけ残す (v1.72)。
+def _prune_cert_pairs(pairs_dir, keep=3):
+    """世代フォルダを新しい順に keep 世代だけ残す (v1.72。
+    keep は有効世代を含む数で、v1.72.3 から 3 = 有効+旧2世代)。
     ポインタ (current) の指す世代は削除しない。"""
     import shutil
     try:
@@ -1321,7 +1322,7 @@ def _selfcert_renew(cfg, data_dir, state):
     ctx2.load_cert_chain(str(link / "fullchain.pem"),
                          str(link / "key.pem"))
     state["pair_dir"] = pair_dir.name
-    _prune_cert_pairs(pairs_dir, keep=2)
+    _prune_cert_pairs(pairs_dir, keep=3)
     try:
         _duckdns_api(cfg["token"], cfg["sub"], txt="")
     except Exception:
