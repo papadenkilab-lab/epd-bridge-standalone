@@ -1203,18 +1203,42 @@ def _activate_cert_pair(link_path, target):
 
 def _prune_cert_pairs(pairs_dir, keep=2):
     """世代フォルダを新しい順に keep 世代だけ残す (v1.72)。
-    現在のリンク先は削除しない。"""
+    ポインタ (current) の指す世代は削除しない。"""
     import shutil
     try:
         dirs = [d for d in pairs_dir.iterdir() if d.is_dir()]
     except Exception:
         return
     dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-    for d in dirs[keep:]:
+    current = pairs_dir / "current"
+    protected = None
+    try:
+        if current.is_symlink():
+            protected = Path(os.path.realpath(current)).name
+    except Exception:
+        protected = None
+    kept = 0
+    for d in dirs:
+        if d.name == protected or kept < keep:
+            kept += 1
+            continue
         try:
             shutil.rmtree(d)
         except Exception:
             pass
+
+
+def _selfcert_effective(data_dir, cert, key):
+    """有効な証明書ペアの実経路を返す (v1.72.1)。世代ポインタ
+    (selfcert_pairs/current) があればその配下のペアを、無ければ
+    環境変数で指定された経路をそのまま返す。"""
+    link = Path(data_dir) / "selfcert_pairs" / "current"
+    try:
+        if link.is_symlink() or link.is_dir():
+            return (str(link / "fullchain.pem"), str(link / "key.pem"))
+    except Exception:
+        pass
+    return (cert, key)
 
 
 def _selfcert_renew(cfg, data_dir, state):
@@ -1273,23 +1297,28 @@ def _selfcert_renew(cfg, data_dir, state):
     na = _cert_not_after(new_c)
     if na is None or na < time.time() + 60 * 86400:
         raise RuntimeError("new certificate expiry check failed")
-    # 初回のみ: 実ファイルで置かれている現行ペアを世代フォルダへ
-    # 取り込んでからリンク化する (現行ペアも保持対象にする)
-    if cert_path.is_file() and not cert_path.is_symlink():
+    # v1.72.1: 有効世代はポインタ (current) 1つで指す。切替は
+    # このリンクの原子的な張り替えだけで行うため、証明書と鍵が
+    # 食い違う状態にはならない。初回は現行ペアを世代として
+    # 取り込み、ポインタをそちらへ向けてから切り替える。
+    link = pairs_dir / "current"
+    if not (link.is_symlink() or link.is_dir()):
         prev_dir = pairs_dir / (stamp + "-prev")
         prev_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(cert_path, prev_dir / "fullchain.pem")
-        if key_path.is_file() and not key_path.is_symlink():
+        if cert_path.is_file():
+            shutil.copyfile(cert_path, prev_dir / "fullchain.pem")
+        if key_path.is_file():
             shutil.copyfile(key_path, prev_dir / "key.pem")
             try:
                 os.chmod(prev_dir / "key.pem", 0o600)
             except Exception:
                 pass
-    _activate_cert_pair(cert_path, new_c)
-    _activate_cert_pair(key_path, new_k)
-    # 切替後の実経路でもペアが読めることを確認する
+        _activate_cert_pair(link, prev_dir)
+    _activate_cert_pair(link, pair_dir)
+    # 切替後の実経路 (ポインタ経由) でもペアが読めることを確認
     ctx2 = _s.SSLContext(_s.PROTOCOL_TLS_SERVER)
-    ctx2.load_cert_chain(str(cert_path), str(key_path))
+    ctx2.load_cert_chain(str(link / "fullchain.pem"),
+                         str(link / "key.pem"))
     state["pair_dir"] = pair_dir.name
     _prune_cert_pairs(pairs_dir, keep=2)
     try:
@@ -1357,7 +1386,9 @@ def _selfcare_loop(data_dir):
         if cfg["selfcert_domain"] and cfg["tls_cert"] \
                 and (tick == 3 or tick % 360 == 0):
             try:
-                na = _cert_not_after(cfg["tls_cert"])
+                eff_cert, _eff_key = _selfcert_effective(
+                    data_dir, cfg["tls_cert"], cfg["tls_key"])
+                na = _cert_not_after(eff_cert)
                 if na is None:
                     _sc_log("証明書の期限が読めませんでした")
                     continue
@@ -1435,8 +1466,10 @@ def main():
     if tls_cert:
         import ssl as _ssl
         try:
+            eff_cert, eff_key = _selfcert_effective(
+                data_dir, tls_cert, tls_key)
             ssl_context = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
-            ssl_context.load_cert_chain(tls_cert, tls_key)
+            ssl_context.load_cert_chain(eff_cert, eff_key)
         except Exception as e:
             print(f"[epd-feed] ERROR: TLS 証明書を読み込めません: {e}",
                   flush=True)
