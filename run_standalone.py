@@ -1188,6 +1188,35 @@ def _wait_txt(domain, expect, timeout_sec=180):
     return False
 
 
+def _activate_cert_pair(link_path, target):
+    """link_path を target へのシンボリックリンクに原子的に
+    切り替える (v1.72)。一時リンクを作ってから os.replace する
+    ため、切替前の実体が途中で消えることはない。"""
+    tmp = link_path.with_name(link_path.name + ".linktmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    os.symlink(str(target), str(tmp))
+    os.replace(str(tmp), str(link_path))
+
+
+def _prune_cert_pairs(pairs_dir, keep=2):
+    """世代フォルダを新しい順に keep 世代だけ残す (v1.72)。
+    現在のリンク先は削除しない。"""
+    import shutil
+    try:
+        dirs = [d for d in pairs_dir.iterdir() if d.is_dir()]
+    except Exception:
+        return
+    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    for d in dirs[keep:]:
+        try:
+            shutil.rmtree(d)
+        except Exception:
+            pass
+
+
 def _selfcert_renew(cfg, data_dir, state):
     """ACME (DNS-01) で TLS_CERT/TLS_KEY を更新する。成功で True。"""
     import acme_client
@@ -1221,23 +1250,48 @@ def _selfcert_renew(cfg, data_dir, state):
     fullchain = client.download_fullchain(order)
     cert_path = Path(cfg["tls_cert"])
     key_path = Path(cfg["tls_key"])
-    tmp_c = cert_path.with_suffix(cert_path.suffix + ".new")
-    tmp_k = key_path.with_suffix(key_path.suffix + ".new")
-    tmp_c.write_text(fullchain, encoding="utf-8")
-    tmp_k.write_text(_ec_sec1_pem(cert_key), encoding="utf-8")
+    # v1.72: 新ペアは世代フォルダへ別名で保存し、ペアの一致と
+    # 期限を検査してから、有効セットをシンボリックリンクの
+    # 張り替えで切り替える。前の有効ペアは世代フォルダに残る。
+    import shutil
+    pairs_dir = Path(data_dir) / "selfcert_pairs"
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    pair_dir = pairs_dir / stamp
+    pair_dir.mkdir(parents=True, exist_ok=True)
+    new_c = pair_dir / "fullchain.pem"
+    new_k = pair_dir / "key.pem"
+    new_c.write_text(fullchain, encoding="utf-8")
+    new_k.write_text(_ec_sec1_pem(cert_key), encoding="utf-8")
     try:
-        os.chmod(tmp_k, 0o600)
+        os.chmod(new_k, 0o600)
     except Exception:
         pass
-    # 書き換え前に、新しい証明書が読めて期限が十分先であることを確認
+    # 切替前に、新しいペアが読めて期限が十分先であることを確認
     import ssl as _s
     ctx = _s.SSLContext(_s.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(str(tmp_c), str(tmp_k))
-    na = _cert_not_after(tmp_c)
+    ctx.load_cert_chain(str(new_c), str(new_k))
+    na = _cert_not_after(new_c)
     if na is None or na < time.time() + 60 * 86400:
         raise RuntimeError("new certificate expiry check failed")
-    os.replace(tmp_c, cert_path)
-    os.replace(tmp_k, key_path)
+    # 初回のみ: 実ファイルで置かれている現行ペアを世代フォルダへ
+    # 取り込んでからリンク化する (現行ペアも保持対象にする)
+    if cert_path.is_file() and not cert_path.is_symlink():
+        prev_dir = pairs_dir / (stamp + "-prev")
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cert_path, prev_dir / "fullchain.pem")
+        if key_path.is_file() and not key_path.is_symlink():
+            shutil.copyfile(key_path, prev_dir / "key.pem")
+            try:
+                os.chmod(prev_dir / "key.pem", 0o600)
+            except Exception:
+                pass
+    _activate_cert_pair(cert_path, new_c)
+    _activate_cert_pair(key_path, new_k)
+    # 切替後の実経路でもペアが読めることを確認する
+    ctx2 = _s.SSLContext(_s.PROTOCOL_TLS_SERVER)
+    ctx2.load_cert_chain(str(cert_path), str(key_path))
+    state["pair_dir"] = pair_dir.name
+    _prune_cert_pairs(pairs_dir, keep=2)
     try:
         _duckdns_api(cfg["token"], cfg["sub"], txt="")
     except Exception:
