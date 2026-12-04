@@ -1210,7 +1210,10 @@ def _selfcert_renew(cfg, data_dir, state):
     order = client.new_order(domain)
     ch = client.dns01_challenge(order)
     if not ch.get("already_valid"):
-        _duckdns_api(cfg["token"], cfg["sub"], txt=ch["txt_value"])
+        res = _duckdns_api(cfg["token"], cfg["sub"], txt=ch["txt_value"])
+        if not res.startswith("OK"):
+            raise RuntimeError(
+                f"DuckDNS の TXT 設定が拒否されました: {res}")
         if not _wait_txt(domain, ch["txt_value"]):
             raise RuntimeError("DNS TXT の伝播がタイムアウトしました")
     client.respond_and_validate(ch["challenge_url"], ch["authz_url"])
