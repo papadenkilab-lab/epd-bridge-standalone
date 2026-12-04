@@ -1211,7 +1211,8 @@ def _selfcert_renew(cfg, data_dir, state):
     ch = client.dns01_challenge(order)
     if not ch.get("already_valid"):
         _duckdns_api(cfg["token"], cfg["sub"], txt=ch["txt_value"])
-        _wait_txt(domain, ch["txt_value"])
+        if not _wait_txt(domain, ch["txt_value"]):
+            raise RuntimeError("DNS TXT の伝播がタイムアウトしました")
     client.respond_and_validate(ch["challenge_url"], ch["authz_url"])
     order = client.finalize(order, csr_der)
     fullchain = client.download_fullchain(order)
