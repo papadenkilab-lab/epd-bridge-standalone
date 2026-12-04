@@ -810,56 +810,108 @@ def start_front_proxy(public_port: int, feed_port: int, adjust_port: int,
            "trailer", "trailers", "transfer-encoding", "upgrade",
            "proxy-authenticate", "proxy-authorization", "host"}
 
+    mem_import_max_bytes = 48 * 1024 * 1024
+    mem_import_gate = threading.BoundedSemaphore(1)
     class FrontHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def _reject_mem_import(self, status, error, extra_headers=None):
+            # 本文を読まずに拒否する場合は、残り本文を次リクエストと
+            # 誤認しないよう接続を閉じる。
+            self.close_connection = True
+            body = json.dumps({"error": error}).encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type",
+                                 "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                for key, value in (extra_headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                pass
 
         def _dispatch(self):
             path = self.path or "/"
             bare = path.split("?", 1)[0]
+            is_mem_import = (self.command == "POST"
+                             and bare == "/api/mem/import")
+            mem_import_acquired = False
+            conn = None
             to_feed = (bare.startswith("/feed/")
                        or bare.startswith("/cert/")
                        or bare.startswith("/devcfg/")
                        or bare in ("/cert_ack", "/cert_request",
                                    "/devcfg_ack"))
             target = feed_port if to_feed else adjust_port
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except Exception:
-                length = 0
-            body = self.rfile.read(length) if length > 0 else None
-            fwd = {"x-forwarded-for", "x-forwarded-proto",
-                   "x-forwarded-host"}
-            headers = {k: v for k, v in self.headers.items()
-                       if k.lower() not in hop and k.lower() not in fwd}
-            headers["Host"] = f"127.0.0.1:{target}"
-            headers["Connection"] = "close"
-            # v1.65: 送信元情報を後段へ引き継ぐ (この中継を通すと
-            # 後段からは送信元が 127.0.0.1 に見えてしまうため)。
-            # X-Forwarded-For は既存の連鎖があれば末尾へ足す。
-            client_ip = (self.client_address[0]
-                         if self.client_address else "")
-            prior = self.headers.get("X-Forwarded-For")
-            if client_ip:
-                headers["X-Forwarded-For"] = (
-                    f"{prior}, {client_ip}" if prior else client_ip)
-            headers["X-Forwarded-Proto"] = (
-                "https" if ssl_context is not None else "http")
-            orig_host = self.headers.get("Host")
-            if orig_host:
-                headers["X-Forwarded-Host"] = orig_host
-            if ssl_context is not None:
-                # v1.63.1: TLS 有効時は内部の2サーバーも HTTPS で
-                # 待ち受けるため、中継も HTTPS でつなぐ (相手は
-                # ローカルホストで証明書は自前の運用証明書のため
-                # ここでは検証しない)
-                import ssl as _ssl
-                conn = http.client.HTTPSConnection(
-                    "127.0.0.1", target, timeout=180,
-                    context=_ssl._create_unverified_context())
+            if is_mem_import:
+                # バックエンドと同じ48MiB上限を本文読込前に適用する。
+                # Content-Lengthの重複・欠落・不正値やchunked本文は拒否。
+                lengths = self.headers.get_all("Content-Length") or []
+                if len(lengths) != 1:
+                    return self._reject_mem_import(400,
+                                                   "bad_content_length")
+                raw_length = lengths[0].strip()
+                if not re.fullmatch(r"[0-9]+", raw_length):
+                    return self._reject_mem_import(400,
+                                                   "bad_content_length")
+                try:
+                    length = int(raw_length)
+                except ValueError:
+                    return self._reject_mem_import(400,
+                                                   "bad_content_length")
+                if self.headers.get("Transfer-Encoding"):
+                    return self._reject_mem_import(
+                        400, "unsupported_transfer_encoding")
+                if length > mem_import_max_bytes:
+                    return self._reject_mem_import(413, "body_too_large")
+                if not mem_import_gate.acquire(blocking=False):
+                    return self._reject_mem_import(
+                        503, "restore_busy", {"Retry-After": "10"})
+                mem_import_acquired = True
             else:
-                conn = http.client.HTTPConnection("127.0.0.1", target,
-                                                  timeout=180)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except Exception:
+                    length = 0
             try:
+                body = self.rfile.read(length) if length > 0 else None
+                if is_mem_import and len(body or b"") != length:
+                    return self._reject_mem_import(400, "incomplete_body")
+                fwd = {"x-forwarded-for", "x-forwarded-proto",
+                       "x-forwarded-host"}
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in hop and k.lower() not in fwd}
+                headers["Host"] = f"127.0.0.1:{target}"
+                headers["Connection"] = "close"
+                # v1.65: 送信元情報を後段へ引き継ぐ (この中継を通すと
+                # 後段からは送信元が 127.0.0.1 に見えてしまうため)。
+                # X-Forwarded-For は既存の連鎖があれば末尾へ足す。
+                client_ip = (self.client_address[0]
+                             if self.client_address else "")
+                prior = self.headers.get("X-Forwarded-For")
+                if client_ip:
+                    headers["X-Forwarded-For"] = (
+                        f"{prior}, {client_ip}" if prior else client_ip)
+                headers["X-Forwarded-Proto"] = (
+                    "https" if ssl_context is not None else "http")
+                orig_host = self.headers.get("Host")
+                if orig_host:
+                    headers["X-Forwarded-Host"] = orig_host
+                if ssl_context is not None:
+                    # v1.63.1: TLS 有効時は内部の2サーバーも HTTPS で
+                    # 待ち受けるため、中継も HTTPS でつなぐ (相手は
+                    # ローカルホストで証明書は自前の運用証明書のため
+                    # ここでは検証しない)
+                    import ssl as _ssl
+                    conn = http.client.HTTPSConnection(
+                        "127.0.0.1", target, timeout=180,
+                        context=_ssl._create_unverified_context())
+                else:
+                    conn = http.client.HTTPConnection("127.0.0.1", target,
+                                                      timeout=180)
                 conn.request(self.command, path, body=body,
                              headers=headers)
                 resp = conn.getresponse()
@@ -885,7 +937,12 @@ def start_front_proxy(public_port: int, feed_port: int, adjust_port: int,
                 except Exception:
                     pass
             finally:
-                conn.close()
+                try:
+                    if conn is not None:
+                        conn.close()
+                finally:
+                    if mem_import_acquired:
+                        mem_import_gate.release()
 
         do_GET = _dispatch
         do_POST = _dispatch
@@ -1220,11 +1277,22 @@ def _prune_cert_pairs(pairs_dir, keep_prev=2):
         active = None
     others = [d for d in dirs if d.name != active]
     others.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    failed = []
+    deleted = 0
     for d in others[keep_prev:]:
         try:
             shutil.rmtree(d)
-        except Exception:
-            pass
+            deleted += 1
+        except Exception as e:
+            # v1.72.6: 削除失敗を握りつぶさず記録し、次回更新時と
+            # 起動時の整理で再試行する (有効ペアには触れない)。
+            failed.append(d.name)
+            print(f"[selfcert] 世代削除に失敗しました: {d.name}: {e}",
+                  flush=True)
+    if failed:
+        print(f"[selfcert] 世代整理: {len(failed)} 件の削除に失敗し、"
+              f"保持世代数は {len(dirs) - deleted} です。"
+              f"次回更新時と起動時に再試行します", flush=True)
 
 
 def _selfcert_effective(data_dir, cert, key):
@@ -1356,6 +1424,12 @@ def _selfcare_loop(data_dir):
     _sc_log(f"DuckDNS 監視を開始します (sub={sub}, "
             f"node={cfg['node_host'] or 'なし'}, "
             f"cert={cfg['selfcert_domain'] or 'なし'})")
+    # v1.72.6: 起動時にも世代整理を1回試す。前回削除に失敗した
+    # 世代を、次の証明書更新まで持ち越さないため。
+    try:
+        _prune_cert_pairs(Path(data_dir) / "selfcert_pairs")
+    except Exception:
+        pass
 
     def save_state():
         try:
