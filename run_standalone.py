@@ -1206,7 +1206,8 @@ def _prune_cert_pairs(pairs_dir, keep=2):
     ポインタ (current) の指す世代は削除しない。"""
     import shutil
     try:
-        dirs = [d for d in pairs_dir.iterdir() if d.is_dir()]
+        dirs = [d for d in pairs_dir.iterdir()
+                if d.is_dir() and not d.is_symlink()]
     except Exception:
         return
     dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
