@@ -242,6 +242,32 @@ def dv_suffix_for(spool: Path, device_id: str):
     return None
 
 
+def panel_for_device(spool: Path, device_id: str, query: str = "") -> str:
+    """端末のパネルを判定する (v1.83)。優先順: クエリ ?panel=、
+    ハートビートの現在表示ファイル名の接尾 (_gdep/_gdeb)。
+    どちらも無ければ従来互換で gdep073e01。
+    /feed/list.txt が gdep 固定だったため gdeb 端末へ誤った
+    サイズの変種版が配られた事故 (2026-12-24) への対処。"""
+    from urllib.parse import parse_qs
+    q = parse_qs(query or "")
+    panel = (q.get("panel") or [""])[0]
+    if panel in PANEL_LIST_SUFFIX:
+        return panel
+    if device_id:
+        hbs = bridge.load_heartbeats(
+            spool.parent / bridge.HEARTBEATS_NAME)
+        for rec in hbs.values():
+            data = (rec or {}).get("data") or {}
+            if str(data.get("device_id") or "") != str(device_id):
+                continue
+            cur = str(data.get("current") or "")
+            for name, suffix in PANEL_LIST_SUFFIX.items():
+                stem = suffix[:-4]  # "_gdep" / "_gdeb"
+                if cur.endswith(stem + ".bin") or (stem + "_dv") in cur:
+                    return name
+    return "gdep073e01"
+
+
 def feed_list_body_dv(spool: Path, panel: str, dv: str) -> bytes:
     """デバイス別変種だけの /feed/list.txt 本文を作る (v1.32、⑦)。
     v1.37: メモリ保持中のファイルも一覧に含める。
@@ -529,17 +555,19 @@ def make_feed_handler(spool: Path):
                     self._send(200, wfile, "application/octet-stream")
                 return
             if path == "/feed/list.txt":
-                # 従来経路は現行ファーム (gdep表示専用) 互換のため gdep のみ返す。
-                # サフィックス無しの旧ファイルは一覧に出さない。
+                # v1.83: 端末のパネルを判定して返す (従来は gdep 固定で
+                # gdeb 端末へ誤サイズが配られた)。判定できない端末は
+                # 従来互換で gdep。サフィックス無しの旧ファイルは出さない。
                 # v1.32: 表示設定の上書きがある端末には変種の一覧を返す (⑦)
                 FEED_STATE["last_contact"] = time.time()
-                dv = dv_suffix_for(spool,
-                                   self.headers.get("X-Device-Id") or "")
+                dev = self.headers.get("X-Device-Id") or ""
+                panel = panel_for_device(
+                    spool, dev, urlparse(self.path).query)
+                dv = dv_suffix_for(spool, dev)
                 if dv:
-                    self._send(200, feed_list_body_dv(
-                        spool, "gdep073e01", dv))
+                    self._send(200, feed_list_body_dv(spool, panel, dv))
                 else:
-                    self._send(200, feed_list_body(spool, "gdep073e01"))
+                    self._send(200, feed_list_body(spool, panel))
                 return
             if path == "/feed/favorites.txt":
                 # お気に入り同期 (v1.12)。favorites.json はデータ置き場の直下
